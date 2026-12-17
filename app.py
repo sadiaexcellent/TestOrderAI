@@ -8,6 +8,8 @@ import os
 import re
 import uuid
 from collections import Counter
+from hmac import compare_digest
+from html import escape as html_escape
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
@@ -156,7 +158,7 @@ def make_quote(catalogue, selections):
                       "line_total": (price * units).quantize(MONEY)})
     for sku, units in demand.items():
         if units > catalogue[sku]["stock"]:
-            raise ValueError(f"{catalogue[sku]['product_name']}: requested {units}, only {catalogue[sku]['stock']} demo selling units available.")
+            raise ValueError(f"{catalogue[sku]['product_name']}: the requested quantity is unavailable. Choose an alternative or reduce your quantity.")
     return lines, sum((line["line_total"] for line in lines), Decimal("0.00"))
 
 
@@ -220,186 +222,423 @@ def invoice_pdf(order):
     return buf.getvalue()
 
 
+# Presentation is deliberately separate from order-processing functions.
+CSS = """
+<style>
+:root { color-scheme: light; }
+.stApp { background: #f4f7f9; color: #142630; }
+[data-testid="stHeader"] {background: rgba(244,247,249,.92);}
+[data-testid="stMainBlockContainer"] {max-width: 1280px; padding: 2rem 2.5rem 4rem;}
+[data-testid="stSidebar"] {background:#ffffff; border-right:1px solid #e4eaed;}
+[data-testid="stSidebar"] [data-testid="stSidebarContent"] {padding:1.25rem .65rem;}
+.stApp h1,.stApp h2,.stApp h3 {color:#122b37; letter-spacing:-.035em; font-weight:700;}
+.stApp h1 {font-size:2.35rem; line-height:1.1; padding-top:.15rem;}
+.stApp h2 {font-size:1.48rem;}
+.stApp h3 {font-size:1.13rem;}
+.stApp p,.stApp label {color:#23404a;}
+[data-testid="stCaptionContainer"] p {color:#5e7580;font-size:.85rem;}
+[data-testid="stVerticalBlockBorderWrapper"] {border:1px solid #dfe8ec;border-radius:18px;background:#fff;}
+div[data-testid="stVerticalBlockBorderWrapper"] > div {padding:.15rem;}
+.stTextInput input,.stTextArea textarea,.stNumberInput input {border-radius:9px !important;}
+[data-baseweb="input"],[data-baseweb="textarea"],[data-baseweb="select"] > div {
+    background:#f8fafb !important; border-color:#dbe5e9 !important; border-radius:10px !important;
+}
+[data-baseweb="input"] input,[data-baseweb="textarea"] textarea,[data-baseweb="select"] span {color:#142630 !important;}
+.stButton button,.stDownloadButton button {border-radius:10px;min-height:2.75rem;font-weight:600;border-color:#cbd9de;}
+.stButton button[kind="primary"],button[data-testid="stBaseButton-primary"] {
+    background:#087e70 !important;color:#fff !important;border-color:#087e70 !important;
+}
+.stButton button[kind="primary"]:hover {background:#086a60 !important;border-color:#086a60 !important;}
+.stButton button:disabled {opacity:.47;}
+div[data-testid="stMetric"] {background:#fff;border:1px solid #dce7eb;border-radius:14px;padding:16px 18px;}
+[data-testid="stMetricValue"] {color:#173d46; font-size:1.85rem;}
+[data-testid="stDataFrame"] {border-radius:12px;overflow:hidden;}
+[data-testid="stExpander"] {border-color:#dfe7eb;border-radius:12px;}
+.oa-brand {display:flex;align-items:center;gap:11px;margin:8px 0 28px;}
+.oa-mark {width:40px;height:40px;display:grid;place-items:center;border-radius:12px;background:#087e70;color:#fff;font-size:20px;font-weight:800;}
+.oa-brandname {font-size:21px;font-weight:800;color:#12323c;letter-spacing:-.04em;line-height:1.15;}
+.oa-brandname small {display:block;font-size:11px;color:#69828a;font-weight:500;letter-spacing:0;}
+.oa-hero {padding:25px 30px;background:#10343e;border-radius:20px;margin:0 0 22px;color:white;}
+.oa-hero h1 {color:white;font-size:2.25rem;letter-spacing:-.05em;margin:0 0 8px;}
+.oa-hero p {color:#c8e2e0;margin:0;font-size:1rem;}
+.oa-steps {display:flex;align-items:center;gap:8px;margin:4px 0 22px;}
+.oa-step {flex:1;padding:11px 9px;text-align:center;border-radius:9px;font-size:.83rem;font-weight:600;background:#e8edf0;color:#647b84;border:1px solid transparent;}
+.oa-step.active {background:#d7efeb;color:#066c60;border-color:#9ed3c9;}
+.oa-step.done {background:#edf6f4;color:#087e70;}
+.oa-total {background:#e7f5f1;border:1px solid #bfe2da;border-radius:14px;padding:20px;margin:10px 0 18px;}
+.oa-total span {color:#366761;font-size:.85rem;font-weight:600;}
+.oa-total strong {display:block;color:#086b5d;font-size:2rem;letter-spacing:-.05em;}
+.oa-line {padding:13px 0;border-bottom:1px solid #e6eef0;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;}
+.oa-line b {font-size:.91rem;color:#16333c;line-height:1.4;}
+.oa-line small {display:block;color:#647f86;font-size:.8rem;margin-top:4px;}
+.oa-line .amount {white-space:nowrap;font-weight:700;color:#143d45;font-size:.93rem;}
+.oa-status {display:inline-block;border-radius:999px;font-size:.8rem;font-weight:650;padding:4px 10px;margin:6px 0 2px;}
+.oa-ok {background:#e3f5ed;color:#17714d;}
+.oa-bad {background:#fff0e0;color:#a34f0c;}
+.oa-receipt {padding:30px;border-radius:17px;background:#e8f6ef;border:1px solid #c5e5d5;margin-bottom:16px;}
+.oa-receipt h2 {color:#126445;margin:0 0 6px;}
+.oa-receipt p {margin:0;color:#426e5e;}
+@media(max-width:650px) {
+ [data-testid="stMainBlockContainer"] {padding:1rem 1rem 3rem;}
+ .oa-hero {padding:20px;}
+ .oa-hero h1 {font-size:1.8rem;}
+ .oa-step {font-size:.72rem;padding:10px 4px;}
+ .oa-total strong {font-size:1.65rem;}
+}
+</style>
+"""
+
+
 def main():
     import streamlit as st
     from groq import Groq
+    import hashlib
 
-    st.set_page_config(page_title="OrderAI", page_icon="🎙️", layout="wide")
-    st.title("OrderAI")
-    st.caption("Voice to order · Pakistani retail and wholesale demonstration")
-    st.warning("Demo mode: prices are KK Mart listed retail prices, not wholesale rates. Stock and the sample carton size are simulated. Orders and inventory last only for this browser session.")
-    for key, initial in [("catalogue", None), ("orders", []), ("draft", None), ("transcript", "")]:
-        if key not in st.session_state:
-            st.session_state[key] = load_catalogue() if key == "catalogue" else initial
-    products, orders = st.session_state.catalogue, st.session_state.orders
-    with st.sidebar:
-        st.header("OrderAI workspace")
-        page = st.radio("Navigate", ["New order", "Orders & invoices", "Catalogue & inventory"])
+    st.set_page_config(page_title="OrderAI", page_icon="🎙️", layout="wide", initial_sidebar_state="expanded")
+    st.markdown(CSS, unsafe_allow_html=True)
+
+    def secret(name, default=""):
         try:
-            secret = st.secrets.get("GROQ_API_KEY", "")
+            return os.getenv(name) or str(st.secrets.get(name, default))
         except Exception:
-            secret = ""
-        api_key = os.getenv("GROQ_API_KEY") or secret
-        if not api_key:
-            api_key = st.text_input("Your Groq API key", type="password", help="Only for this session. Prefer Streamlit Secrets for deployment.")
-        model = st.text_input("Groq language model", value=os.getenv("GROQ_MODEL", LLM_DEFAULT))
-        st.caption("Groq is the only external AI service. Audio/typed orders are sent to Groq. Use fictional customer data.")
-        st.metric("Catalogue products", len(products))
-        st.metric("Confirmed orders", sum(o["status"] == "Confirmed" for o in orders))
+            return os.getenv(name) or default
 
-    def label(sku):
-        row = products[sku]
-        return f"{row['product_name']} | {money(row['price'])} | {row['stock']} units"
+    for key, initial in [("orders", []), ("draft", None), ("receipt_id", None),
+                         ("admin_unlocked", False), ("retailer_id", "Demo Retailer"),
+                         ("order_text", "")]:
+        if key not in st.session_state:
+            st.session_state[key] = initial
+    if "catalogue" not in st.session_state:
+        try:
+            st.session_state.catalogue = load_catalogue()
+        except Exception:
+            st.error("Catalogue could not be loaded. Check that catalogue.csv is beside app.py in GitHub.")
+            st.stop()
+    products, orders = st.session_state.catalogue, st.session_state.orders
 
-    if page == "New order":
-        st.header("Place an order")
-        customer = st.text_input("Retailer / demo customer ID", value="Demo Retailer")
-        prior_orders = [o for o in orders if o["customer"].strip().casefold() == customer.strip().casefold() and o["status"] == "Confirmed"]
-        prior_id = st.selectbox("Repeat a previous order (optional)", [""] + [o["id"] for o in prior_orders],
-                                format_func=lambda x: f"{x}" if x else "New order")
-        prior = next((o for o in prior_orders if o["id"] == prior_id), None)
-        medium = st.radio("Input method", ["Type or paste text", "Record voice note", "Upload audio"], horizontal=True)
-        audio = None
-        if medium == "Record voice note":
-            audio = st.audio_input("Record in Urdu, English or a mixture")
-        elif medium == "Upload audio":
-            audio = st.file_uploader("Upload a saved WhatsApp voice note or audio file", type=["ogg", "opus", "wav", "mp3", "m4a", "webm", "mp4", "flac"])
-        if audio is not None and st.button("Transcribe audio"):
-            if not api_key:
-                st.error("Add a Groq API key first.")
-            else:
-                try:
-                    with st.spinner("Transcribing your voice note…"):
-                        st.session_state.transcript = transcribe(Groq(api_key=api_key), audio)
-                        st.session_state["order_text"] = st.session_state.transcript
-                except Exception as e:
-                    st.error("Transcription failed. Check the audio format, connection and Groq limits. " + type(e).__name__)
-        if "order_text" not in st.session_state:
-            st.session_state["order_text"] = ""
-        message = st.text_area("Order message / editable transcription", key="order_text", height=100,
-                                placeholder="Bhai, 10 cartons Olpers milk 1L, 5 packets Tapal Danedar 900g aur 20 Dalda oil 1L bhej dena.")
-        st.caption("For a repeat order, select the previous order and say: Pichlay order wala bhej dein, bas oil double kar dein.")
-        with st.expander("Manual ordering (no AI key needed)"):
-            manual_query = st.text_input("Product search words", placeholder="Olpers milk 1L")
-            if st.button("Start manual draft", disabled=not manual_query.strip() or not customer.strip()):
-                st.session_state.draft = {"id": uuid.uuid4().hex, "customer": customer.strip(), "message": manual_query,
-                                          "items": [{"query": manual_query, "quantity": 1, "unit": "unit"}]}
-        if st.button("Understand order with AI", type="primary", disabled=not message.strip() or not customer.strip()):
-            if not api_key:
-                st.error("Add your Groq API key in the sidebar or Streamlit Secrets.")
-            else:
-                try:
-                    old = None if not prior else [{k: row[k] for k in ("sku","product_name","quantity","unit","units_per_carton")} for row in prior["lines"]]
-                    with st.spinner("Understanding the products and quantities…"):
-                        items = extract_order(Groq(api_key=api_key), message.strip(), model, old)
-                    st.session_state.draft = {"id": uuid.uuid4().hex, "customer": customer.strip(), "message": message.strip(), "items": items}
-                except ValueError as e:
-                    st.error(str(e))
-                except Exception as e:
-                    st.error("Order understanding failed. Check API key, selected model, connection and free-tier rate limits. " + type(e).__name__)
-        draft = st.session_state.draft
-        if draft:
+    def product_label(sku):
+        p = products[sku]
+        return f"{p['product_name']} — {money(p['price'])}"
+
+    def admin_label(sku):
+        p = products[sku]
+        return f"{p['product_name']} — {p['stock']} units"
+
+    def hero(title, description):
+        st.markdown(f'<div class="oa-hero"><h1>{html_escape(title)}</h1><p>{html_escape(description)}</p></div>', unsafe_allow_html=True)
+
+    def steps(active):
+        labels = ["1  Your order", "2  Review", "3  Confirmed"]
+        html = "".join(f'<div class="oa-step {"active" if i==active else "done" if i<active else ""}">{label}</div>'
+                       for i, label in enumerate(labels))
+        st.markdown('<div class="oa-steps">'+html+'</div>', unsafe_allow_html=True)
+
+    def status_text(ok, text):
+        st.markdown(f'<span class="oa-status {"oa-ok" if ok else "oa-bad"}">{html_escape(text)}</span>', unsafe_allow_html=True)
+
+    def order_lines(lines, total):
+        for line in lines:
+            desc = f"{line['quantity']} {line['unit']}(s)"
+            if line["unit"] == "carton":
+                desc += f" ({line['selling_units']} units)"
+            desc += f" · {money(line['unit_price'])} per unit"
+            st.markdown(
+                f'<div class="oa-line"><div><b>{html_escape(line["product_name"])}</b>'
+                f'<small>{html_escape(desc)}</small></div><div class="amount">{html_escape(money(line["line_total"]))}</div></div>',
+                unsafe_allow_html=True)
+        st.markdown(f'<div class="oa-total"><span>Total payable · PKR</span><strong>{html_escape(money(total))}</strong></div>', unsafe_allow_html=True)
+
+    def clear_order():
+        st.session_state.draft = None
+        st.session_state.receipt_id = None
+        st.session_state.order_text = ""
+
+    def receipt_order(order, key):
+        order_lines(order["lines"], order["total"])
+        st.download_button("Download invoice (PDF)", invoice_pdf(order),
+                           file_name=order["id"]+".pdf", mime="application/pdf",
+                           key=key+"pdf", use_container_width=True)
+        st.download_button("Download order summary", order_summary(order),
+                           file_name=order["id"]+".txt", key=key+"txt", use_container_width=True)
+
+    api_key = secret("GROQ_API_KEY")
+    model = secret("GROQ_MODEL", LLM_DEFAULT)
+    pin = secret("DISTRIBUTOR_PIN", "orderai-demo")
+
+    with st.sidebar:
+        st.markdown('<div class="oa-brand"><div class="oa-mark">O</div><div class="oa-brandname">OrderAI<small>Voice to order</small></div></div>', unsafe_allow_html=True)
+        workspace = st.radio("Workspace", ["Retailer", "Distributor"], label_visibility="collapsed")
+        if workspace == "Retailer":
+            nav = st.radio("Menu", ["Place an order", "My orders"], label_visibility="collapsed")
             st.divider()
-            st.subheader("Review and clarify")
-            st.write(f"Retailer: {draft['customer']}")
-            st.caption("Review every product, pack size and quantity. Exact catalogue matches may be pre-selected; ambiguous requests require your choice. Search again to select alternatives.")
-            picks = []
-            ready = True
-            for index, item in enumerate(draft["items"]):
-                k = draft["id"] + "-" + str(index)
-                with st.container(border=True):
-                    st.markdown(f"**Item {index+1}:** {item['query']}")
-                    if st.checkbox("Omit this item from the order (customer approved)", key=k+"omit"):
-                        continue
-                    query = st.text_input("Search catalogue / clarify size or brand", item["query"], key=k+"q")
-                    matches = candidates(products, query)
-                    exact = [x for x in matches if x == query or norm(products[x]["product_name"]) == norm(query)]
-                    options = [""] + matches
-                    sku = st.selectbox("Choose exact product", options, index=options.index(exact[0]) if len(exact)==1 else 0,
-                                       format_func=lambda x: label(x) if x else "Select a product", key=k+"sku")
-                    if not matches:
-                        st.info("No confident catalogue candidate. Try a different name, brand or size.")
-                    c1, c2 = st.columns(2)
-                    qty = c1.number_input("Order quantity", min_value=1, max_value=10000, value=item["quantity"], step=1, key=k+"qty")
-                    unit_options = ["Select", "unit", "carton"]
-                    unit = c2.selectbox("Ordering unit", unit_options, index=unit_options.index(item["unit"]) if item["unit"] in unit_options else 0, key=k+"unit")
-                    pack = None
-                    if unit == "carton":
-                        default = products[sku]["carton"] if sku in products else None
-                        pack = st.number_input("Selling units per carton (confirm)", min_value=1, max_value=1000, value=default, step=1, key=k+"carton")
-                        st.caption("Carton counts are missing from the source catalogue. The Olpers 1L demo default is assumed; replace with the actual count or a clearly agreed demo count.")
-                    if not sku or qty is None or unit == "Select" or (unit=="carton" and pack is None):
-                        ready = False
-                    picks.append({"sku":sku, "quantity":int(qty) if qty is not None else None, "unit":unit, "units_per_carton":int(pack) if pack else None})
-            if st.button("Add another item to this draft"):
-                draft["items"].append({"query":"Search product", "quantity":None, "unit":"unknown"})
+            customer = st.text_input("Retailer name / demo ID", key="retailer_id",
+                                     disabled=st.session_state.draft is not None)
+            if not api_key:
+                with st.expander("Connect AI"):
+                    api_key = st.text_input("Groq API key", type="password", help="Set GROQ_API_KEY in Streamlit Secrets for deployment.")
+            st.caption("Demo prices and inventory. Use fictional customer details.")
+        else:
+            st.caption("Distributor access")
+            if st.session_state.admin_unlocked:
+                nav = st.radio("Menu", ["Overview & orders", "Inventory"], label_visibility="collapsed")
+                if st.button("Lock workspace", use_container_width=True):
+                    st.session_state.admin_unlocked = False
+                    st.rerun()
+            else:
+                nav = "Login"
+            customer = ""
+        st.caption("Data lasts for this browser session.")
+
+    if workspace == "Retailer":
+        my_orders = [o for o in orders if o["customer"].strip().casefold() == customer.strip().casefold()]
+        if nav == "My orders":
+            hero("My orders", "Review confirmed orders and download your invoices.")
+            if not my_orders:
+                st.info("You have no orders yet. Place your first order from the menu.")
+            else:
+                for order in my_orders:
+                    with st.container(border=True):
+                        c1, c2 = st.columns([3,1])
+                        c1.markdown(f"**{order['id']}**")
+                        c1.caption(order["date"][:10])
+                        c2.metric("Order total", money(order["total"]))
+                        status_text(order["status"]=="Confirmed", order["status"])
+                        with st.expander("View products and invoice"):
+                            receipt_order(order, "my"+order["id"])
+            return
+
+        hero("Place an order", "Speak, type or upload a voice note. Check your order before confirming.")
+        draft = st.session_state.draft
+        latest = next((o for o in my_orders if o["id"] == st.session_state.receipt_id), None)
+        if latest and not draft:
+            steps(2)
+            st.markdown(f'<div class="oa-receipt"><h2>Order {html_escape(latest["status"].lower())}</h2><p>Order {html_escape(latest["id"])} has been recorded.</p></div>', unsafe_allow_html=True)
+            with st.container(border=True):
+                st.subheader("Your receipt")
+                receipt_order(latest, "last"+latest["id"])
+            if st.button("Place another order", type="primary", use_container_width=True):
+                clear_order()
                 st.rerun()
-            if st.button("Discard draft"):
-                st.session_state.draft = None
-                st.rerun()
-            if ready and picks:
-                try:
-                    lines, total = make_quote(products, picks)
-                    st.subheader("Order summary")
-                    st.dataframe([{"Product":x["product_name"],"Order qty":x["quantity"],"Unit":x["unit"],
-                                   "Selling units":x["selling_units"],"Price (PKR)":float(x["unit_price"]),"Total (PKR)":float(x["line_total"])} for x in lines], hide_index=True, use_container_width=True)
-                    st.metric("Total payable (demo)", money(total))
-                    # A versioned acknowledgement becomes unchecked if a line or total changes.
-                    import hashlib
-                    signature = hashlib.sha256(str((lines, total)).encode()).hexdigest()[:16]
-                    agreed = st.checkbox("Customer has reviewed and confirmed this exact order summary", key=draft["id"]+signature)
-                    if st.button("Confirm and reserve stock", type="primary", disabled=not agreed):
+            return
+
+        if draft is None:
+            steps(0)
+            with st.container(border=True):
+                st.subheader("How would you like to order?")
+                medium = st.radio("Order method", ["Type message", "Record voice", "Upload audio"], horizontal=True, label_visibility="collapsed")
+                prior_orders = [o for o in my_orders if o["status"]=="Confirmed"]
+                if prior_orders:
+                    prior_id = st.selectbox("Repeat previous order (optional)", [""] + [o["id"] for o in prior_orders],
+                                            format_func=lambda x: "New order" if not x else x)
+                else:
+                    prior_id = ""
+                prior = next((o for o in prior_orders if o["id"]==prior_id), None)
+                if prior:
+                    st.caption('Example: "Pichlay order wala bhej dein, bas oil double kar dein."')
+                audio = None
+                if medium == "Record voice":
+                    audio = st.audio_input("Record your order in Urdu or English")
+                elif medium == "Upload audio":
+                    audio = st.file_uploader("Upload a saved voice note", type=["ogg","opus","wav","mp3","m4a","webm","mp4","flac"])
+                if audio is not None and st.button("Transcribe voice note", type="primary", use_container_width=True):
+                    if not api_key:
+                        st.error("Connect your Groq API key first.")
+                    else:
                         try:
-                            order = confirm_order(products, orders, draft, picks, lines, total)
-                            st.session_state.draft = None
-                            st.session_state["latest_id"] = order["id"]
+                            with st.spinner("Transcribing your voice…"):
+                                st.session_state.order_text = transcribe(Groq(api_key=api_key), audio)
+                        except Exception:
+                            st.error("Could not transcribe this audio. Check the file format and API connection, or type your order below.")
+                message = st.text_area("Your order" if medium=="Type message" else "Review or edit transcription",
+                                      key="order_text", height=125, placeholder="E.g. 10 cartons Olpers milk 1L, 5 Tapal Danedar 900g and 20 Dalda oil 1L.")
+                st.caption("Urdu, Roman Urdu and English are supported. Include pack size if you know it.")
+                if st.button("Review my order", type="primary", use_container_width=True,
+                             disabled=not message.strip() or not customer.strip()):
+                    if not api_key:
+                        st.error("Connect AI in the sidebar, or use manual product search.")
+                    else:
+                        try:
+                            old = None if not prior else [{k:x[k] for k in ("sku","product_name","quantity","unit","units_per_carton")} for x in prior["lines"]]
+                            with st.spinner("Finding your products…"):
+                                items = extract_order(Groq(api_key=api_key), message.strip(), model, old)
+                            st.session_state.draft = {"id":uuid.uuid4().hex,"customer":customer.strip(),"message":message.strip(),"items":items}
                             st.rerun()
                         except ValueError as e:
                             st.error(str(e))
-                except ValueError as e:
-                    st.error(str(e) + " Choose an available alternative or adjust quantity.")
-            else:
-                st.info("Complete the missing selections above to calculate the total.")
-        latest = next((o for o in orders if o["id"] == st.session_state.get("latest_id")), None)
-        if latest:
-            st.success(f"Recorded order {latest['id']}. View it under Orders & invoices.")
-            st.download_button("Download latest demo invoice (PDF)", invoice_pdf(latest), file_name=latest["id"]+".pdf", mime="application/pdf")
-    elif page == "Orders & invoices":
-        st.header("Orders & invoices")
-        confirmed = [o for o in orders if o["status"]=="Confirmed"]
-        a,b,c = st.columns(3)
-        a.metric("Orders recorded", len(orders)); b.metric("Active confirmed", len(confirmed))
-        c.metric("Confirmed value", money(sum((o["total"] for o in confirmed), Decimal(0))))
+                        except Exception:
+                            st.error("AI could not read the order. Check your Groq key, model and free-tier limits. Try again or use manual search.")
+            with st.expander("Prefer to search products manually?"):
+                manual = st.text_input("Find a product", placeholder="Olpers milk 1L")
+                if st.button("Add product", disabled=not manual.strip() or not customer.strip(), use_container_width=True):
+                    st.session_state.draft = {"id":uuid.uuid4().hex,"customer":customer.strip(),"message":manual,
+                                              "items":[{"query":manual,"quantity":1,"unit":"unit"}]}
+                    st.rerun()
+            return
+
+        steps(1)
+        st.subheader("Review your items")
+        st.caption("Choose the correct products and quantities. You can change an item before confirming.")
+        with st.expander("Original order message"):
+            st.write(draft["message"])
+        left, right = st.columns([1.65,1], gap="large")
+        picks, ready = [], True
+        with left:
+            for index, item in enumerate(draft["items"]):
+                k = draft["id"] + "-" + str(index)
+                with st.container(border=True):
+                    item_title = products[item["query"]]["product_name"] if item["query"] in products else item["query"]
+                    st.markdown("**"+html_escape(item_title or "New item")+"**")
+                    with st.expander("Search another product / remove", expanded=not bool(item_title)):
+                        query = st.text_input("Product search", item_title, key=k+"q")
+                        omit = st.checkbox("Remove this item", key=k+"omit")
+                    if omit:
+                        st.caption("Removed from this order.")
+                        continue
+                    lookup = item["query"] if item["query"] in products and query == item_title else query
+                    matches = candidates(products, lookup)
+                    exact = [x for x in matches if x==lookup or norm(products[x]["product_name"])==norm(lookup)]
+                    options = [""] + matches
+                    sku = st.selectbox("Product and price", options, index=options.index(exact[0]) if len(exact)==1 else 0,
+                                       format_func=lambda x: product_label(x) if x else "Choose the exact product",
+                                       key=k+"sku-"+hashlib.sha256(query.encode()).hexdigest()[:10])
+                    if not matches:
+                        st.info("No match found. Try a different product name or brand.")
+                    a,b = st.columns(2)
+                    qty = a.number_input("Quantity", min_value=1,max_value=10000,value=item["quantity"],step=1,key=k+"qty")
+                    unit_options = ["Select","unit","carton"]
+                    unit = b.selectbox("Pack type", unit_options,
+                                       index=unit_options.index(item["unit"]) if item["unit"] in unit_options else 0,
+                                       format_func=lambda x: {"unit":"Individual pack","carton":"Carton","Select":"Choose type"}[x],key=k+"unit")
+                    pack = products[sku]["carton"] if sku and unit=="carton" else None
+                    if sku and unit=="carton":
+                        if pack is None:
+                            st.info("Carton packing is not set for this product. Choose individual packs or ask the distributor to set the carton size.")
+                        else:
+                            st.caption(f"{pack} individual selling units per carton (demo packaging).")
+                    valid = bool(sku and qty is not None and unit in ("unit","carton") and (unit!="carton" or pack))
+                    if valid:
+                        qty_units = int(qty)*(pack if unit=="carton" else 1)
+                        available = qty_units <= products[sku]["stock"]
+                        status_text(available, "Available for your order" if available else "Requested quantity unavailable")
+                        if not available:
+                            st.caption("Select an alternative or adjust your quantity.")
+                        st.markdown("**"+money(products[sku]["price"]*qty_units)+"**")
+                        picks.append({"sku":sku,"quantity":int(qty),"unit":unit,"units_per_carton":pack})
+                        if not available:
+                            ready=False
+                    else:
+                        ready=False
+                        st.caption("Complete the product and quantity above.")
+            a,b=st.columns(2)
+            if a.button("＋ Add item", use_container_width=True):
+                if len(draft["items"]) < 30:
+                    draft["items"].append({"query":"", "quantity":None,"unit":"unknown"})
+                    st.rerun()
+                else:
+                    st.warning("Maximum 30 lines per order.")
+            if b.button("Start again", use_container_width=True):
+                clear_order()
+                st.rerun()
+        with right:
+            with st.container(border=True):
+                st.subheader("Order summary")
+                st.caption(draft["customer"])
+                if not ready or not picks:
+                    st.info("Complete all items and resolve availability before confirming.")
+                else:
+                    try:
+                        lines,total=make_quote(products,picks)
+                        order_lines(lines,total)
+                        signature=hashlib.sha256(str((lines,total)).encode()).hexdigest()[:16]
+                        agreed=st.checkbox("I have checked my order",key=draft["id"]+signature)
+                        if st.button("Confirm order",type="primary",disabled=not agreed,use_container_width=True):
+                            order=confirm_order(products,orders,draft,picks,lines,total)
+                            st.session_state.draft=None
+                            st.session_state.receipt_id=order["id"]
+                            st.rerun()
+                    except ValueError as e:
+                        st.warning(str(e))
+                st.caption("Your invoice is generated after confirmation. Demo selling prices are based on the source catalogue's listed retail rates.")
+        return
+
+    # Distributor details never appear in retailer-facing labels or error messages.
+    if not st.session_state.admin_unlocked:
+        hero("Distributor workspace","Manage orders, product prices and warehouse inventory.")
+        c1,c2,c3=st.columns([1,1.5,1])
+        with c2:
+            with st.container(border=True):
+                st.subheader("Sign in")
+                entered=st.text_input("Distributor PIN",type="password",key="admin_pin_input")
+                if st.button("Unlock",type="primary",use_container_width=True):
+                    if compare_digest(entered.encode(),pin.encode()):
+                        st.session_state.admin_unlocked=True
+                        st.rerun()
+                    else:
+                        st.error("Incorrect PIN.")
+                st.caption("Use the PIN configured in Streamlit Secrets. Demo access only; not production authentication.")
+        return
+
+    if nav=="Overview & orders":
+        hero("Distributor overview","Track confirmed orders and monitor stock availability.")
+        active=[o for o in orders if o["status"]=="Confirmed"]
+        a,b,c,d=st.columns(4)
+        a.metric("Orders",len(orders))
+        b.metric("Confirmed",len(active))
+        c.metric("Confirmed value",money(sum((o["total"] for o in active),Decimal(0))))
+        d.metric("Out of stock",sum(p["stock"]==0 for p in products.values()))
+        st.subheader("Recent orders")
         if not orders:
-            st.info("No orders yet. Create and confirm an order first.")
+            st.info("No orders yet. Confirm an order in the retailer workspace to see it here.")
         else:
-            st.dataframe([{"Order":o["id"],"Retailer":o["customer"],"Status":o["status"],"Date":o["date"],"Total (PKR)":float(o["total"])} for o in orders], hide_index=True, use_container_width=True)
-            for order in orders:
-                with st.expander(f"{order['id']} — {order['customer']} — {order['status']}"):
-                    st.text(order_summary(order))
-                    st.download_button("Download demo PDF invoice", invoice_pdf(order), file_name=order["id"]+".pdf", mime="application/pdf", key=order["id"]+"pdf")
-                    st.download_button("Download summary to share manually", order_summary(order), file_name=order["id"]+".txt", key=order["id"]+"txt")
-                    if order["status"]=="Confirmed" and st.button("Cancel & release stock",key=order["id"]+"cancel"):
-                        cancel_order(products, order); st.rerun()
+            st.dataframe([{"Order":o["id"],"Retailer":o["customer"],"Status":o["status"],"Total (PKR)":float(o["total"]),"Date":o["date"][:10]} for o in orders],
+                         hide_index=True,use_container_width=True)
+            selected=st.selectbox("Choose order to manage",[o["id"] for o in orders])
+            order=next(o for o in orders if o["id"]==selected)
+            with st.container(border=True):
+                st.subheader(order["id"])
+                status_text(order["status"]=="Confirmed",order["status"])
+                receipt_order(order,"admin"+order["id"])
+                if order["status"]=="Confirmed":
+                    if st.button("Cancel order and release inventory",key="cancel"+order["id"],use_container_width=True):
+                        cancel_order(products,order)
+                        st.rerun()
     else:
-        st.header("Product catalogue & demo inventory")
-        search = st.text_input("Search name, brand, SKU, size")
-        category = st.selectbox("Collection", ["All","Grocery","Household"])
-        filtered = [p for p in products.values() if (category=="All" or p["category"]==category) and (not search or norm(search) in norm(" ".join([p["product_name"],p["brand"],p["sku"],p["source_sku"],p["pack_size"],p["aliases"]])))]
-        st.caption(f"{len(filtered)} products. Blank brand or pack size means not reliably extracted from the source title.")
-        st.dataframe([{"SKU":p["sku"],"Product":p["product_name"],"Brand":p["brand"],"Size":p["pack_size"],"Category":p["category"],
-                       "Listed retail (PKR)":float(p["listed_retail_price_pkr"]),"Demo selling price":float(p["price"]),"Demo available units":p["stock"]} for p in filtered], hide_index=True, use_container_width=True)
+        hero("Inventory","Manage internal product prices, stock and carton sizes.")
+        a,b,c=st.columns(3)
+        a.metric("Products",len(products))
+        b.metric("Out of stock",sum(p["stock"]==0 for p in products.values()))
+        c.metric("Low stock (1–10)",sum(0<p["stock"]<=10 for p in products.values()))
+        col1,col2,col3=st.columns([2,1,1])
+        search=col1.text_input("Search products",placeholder="Product, brand, size or SKU")
+        category=col2.selectbox("Category",["All","Grocery","Household"])
+        availability=col3.selectbox("Stock filter",["All","In stock","Low stock","Out of stock"])
+        filtered=[p for p in products.values() if
+                  (category=="All" or p["category"]==category)
+                  and (not search or norm(search) in norm(" ".join([p["product_name"],p["brand"],p["sku"],p["source_sku"],p["pack_size"],p["aliases"]])))
+                  and (availability=="All" or (availability=="In stock" and p["stock"]>0)
+                       or (availability=="Low stock" and 0<p["stock"]<=10) or (availability=="Out of stock" and p["stock"]==0))]
+        st.caption(f"{len(filtered):,} products shown. Demo stock is internal to this workspace.")
+        st.dataframe([{"Product":p["product_name"],"Category":p["category"],"Pack size":p["pack_size"],"Price (PKR)":float(p["price"]),
+                       "Available units":p["stock"],"Units/carton":p["carton"],"SKU":p["sku"]} for p in filtered],
+                     hide_index=True,use_container_width=True)
         if filtered:
-            sku = st.selectbox("Edit demo price / available stock", [p["sku"] for p in filtered], format_func=label)
-            p = products[sku]
-            x,y = st.columns(2)
-            price = x.number_input("Demo price (PKR per listed selling unit)", min_value=0.0, value=float(p["price"]), step=1.0, key=sku+"price")
-            stock = y.number_input("Available demo units",min_value=0,value=p["stock"],step=1,key=sku+"stock")
-            if st.button("Update demo inventory"):
-                p["price"] = Decimal(str(price)).quantize(MONEY); p["stock"] = int(stock)
-                st.success("Updated for this session.")
-        st.download_button("Download original cleaned catalogue (CSV)", CATALOGUE.read_bytes(), file_name="catalogue.csv", mime="text/csv")
+            with st.container(border=True):
+                st.subheader("Update product")
+                sku=st.selectbox("Select a product",[p["sku"] for p in filtered],format_func=admin_label)
+                p=products[sku]
+                # Use a form so price/stock/carton changes are applied together.
+                with st.form("edit-"+sku):
+                    x,y,z=st.columns(3)
+                    price=x.number_input("Selling price (PKR)",min_value=0.0,value=float(p["price"]),step=1.0)
+                    stock=y.number_input("Available units",min_value=0,value=p["stock"],step=1)
+                    carton=z.number_input("Units per carton",min_value=0,max_value=1000,value=p["carton"] or 0,step=1,help="0 means carton packaging is not configured.")
+                    if st.form_submit_button("Save changes",type="primary",use_container_width=True):
+                        p["price"]=Decimal(str(price)).quantize(MONEY)
+                        p["stock"]=int(stock)
+                        p["carton"]=int(carton) or None
+                        st.success("Inventory updated for this session.")
+        st.download_button("Download original catalogue (CSV)",CATALOGUE.read_bytes(),file_name="catalogue.csv",mime="text/csv")
 
 
-if __name__ == "__main__":
+if __name__=="__main__":
     main()
